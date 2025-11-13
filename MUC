@@ -1,0 +1,349 @@
+import javax.swing.*;
+import java.awt.*;
+import java.awt.event.*;
+import java.io.*;
+import java.net.*;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * A complete Multi-User Chat Application in a single Java file.
+ * * This file contains all three necessary components:
+ * 1. ChatApplication: The main launcher. It asks if you want to run a Server or Client.
+ * 2. ChatServer: The backend server that listens for connections and broadcasts messages.
+ * 3. ChatClient: The Swing-based GUI for users to connect, send, and receive messages.
+ *
+ * HOW TO RUN:
+ * 1. Compile and run this file.
+ * 2. A dialog will appear. Select "Run Server".
+ * - A console message "Chat Server started..." will appear.
+ * 3. Run the file AGAIN.
+ * 4. Select "Run Client". A GUI window will pop up.
+ * 5. Enter server address (e.g., "localhost" or "127.0.0.1") and a username.
+ * 6. Run the file AGAIN to launch a second client.
+ * 7. The two clients can now chat with each other.
+ */
+public class ChatApplication {
+
+    public static void main(String[] args) {
+        // Use SwingUtilities.invokeLater to ensure the GUI prompt is on the Event Dispatch Thread
+        SwingUtilities.invokeLater(() -> {
+            Object[] options = {"Run Server", "Run Client"};
+            int choice = JOptionPane.showOptionDialog(
+                    null,
+                    "What do you want to run?",
+                    "Multi-User Chat Launcher",
+                    JOptionPane.YES_NO_OPTION,
+                    JOptionPane.QUESTION_MESSAGE,
+                    null,
+                    options,
+                    options[0]
+            );
+
+            if (choice == JOptionPane.YES_OPTION) {
+                // Run the Server
+                new Thread(() -> {
+                    try {
+                        ChatServer.main(null);
+                    } catch (IOException e) {
+                        System.err.println("Failed to start server: " + e.getMessage());
+                    }
+                }).start();
+            } else if (choice == JOptionPane.NO_OPTION) {
+                // Run the Client
+                // The client GUI will be created on the EDT
+                ChatClient.main(null);
+            }
+            // If user closes dialog, app exits.
+        });
+    }
+}
+
+/**
+ * The Chat Server component.
+ * Listens on a port, accepts client connections, and manages message broadcasting.
+ */
+class ChatServer {
+    private static final int PORT = 9090;
+    
+    // Using ConcurrentHashMap.newKeySet() for a thread-safe Set of writers.
+    private static final Set<ClientHandler> clientHandlers = ConcurrentHashMap.newKeySet();
+
+    public static void main(String[] args) throws IOException {
+        System.out.println("Chat Server started on port " + PORT);
+        ExecutorService pool = Executors.newCachedThreadPool();
+
+        try (ServerSocket listener = new ServerSocket(PORT)) {
+            while (true) {
+                // Wait for a client to connect
+                Socket clientSocket = listener.accept();
+                
+                // Create a new handler for this client
+                ClientHandler clientThread = new ClientHandler(clientSocket);
+                clientHandlers.add(clientThread);
+                
+                // Start the handler thread
+                pool.execute(clientThread);
+            }
+        }
+    }
+
+    /**
+     * Broadcasts a message to all connected clients.
+     * @param message The message to broadcast.
+     */
+    public static void broadcast(String message) {
+        for (ClientHandler handler : clientHandlers) {
+            handler.sendMessage(message);
+        }
+    }
+
+    /**
+     * Removes a client handler from the set (e.g., when a client disconnects).
+     * @param handler The client handler to remove.
+     */
+    public static void removeClient(ClientHandler handler) {
+        clientHandlers.remove(handler);
+    }
+}
+
+/**
+ * Handles communication for a single client on a separate thread.
+ */
+class ClientHandler implements Runnable {
+    private final Socket socket;
+    private PrintWriter writer;
+    private BufferedReader reader;
+    private String username;
+
+    public ClientHandler(Socket socket) {
+        this.socket = socket;
+    }
+
+    @Override
+    public void run() {
+        try {
+            // Initialize reader and writer
+            InputStream input = socket.getInputStream();
+            reader = new BufferedReader(new InputStreamReader(input));
+            OutputStream output = socket.getOutputStream();
+            writer = new PrintWriter(output, true); // true for auto-flush
+
+            // Request a username
+            writer.println("SUBMIT_USERNAME");
+            username = reader.readLine();
+            if (username == null || username.trim().isEmpty()) {
+                username = "Guest" + (int)(Math.random() * 1000);
+            }
+
+            // Welcome message to this client
+            writer.println("WELCOME " + username);
+            
+            // Announce new client to all others
+            System.out.println(username + " has connected.");
+            ChatServer.broadcast("[SYSTEM] " + username + " has joined the chat.");
+
+            // Listen for messages from this client
+            String clientMessage;
+            while ((clientMessage = reader.readLine()) != null) {
+                if ("QUIT".equalsIgnoreCase(clientMessage)) {
+                    break;
+                }
+                // Broadcast the message
+                String formattedMessage = username + ": " + clientMessage;
+                System.out.println("Broadcasting: " + formattedMessage);
+                ChatServer.broadcast(formattedMessage);
+            }
+
+        } catch (SocketException se) {
+            // This often happens when a client just closes the window
+            System.out.println(username + " disconnected abruptly.");
+        } catch (IOException e) {
+            System.err.println("Error in ClientHandler for " + username + ": " + e.getMessage());
+        } finally {
+            // Client has disconnected
+            if (username != null) {
+                System.out.println(username + " has left.");
+                ChatServer.removeClient(this);
+                ChatServer.broadcast("[SYSTEM] " + username + " has left the chat.");
+            }
+            try {
+                socket.close();
+            } catch (IOException e) {
+                // ignore
+            }
+            if (writer != null) {
+                writer.close();
+            }
+            if (reader != null) {
+                try {
+                    reader.close();
+                } catch (IOException e) {
+                    // ignore
+                }
+            }
+        }
+    }
+
+    /**
+     * Sends a message to this specific client.
+     * @param message The message to send.
+     */
+    public void sendMessage(String message) {
+        if (writer != null) {
+            writer.println(message);
+        }
+    }
+}
+
+/**
+ * The Chat Client component.
+ * Provides a Swing GUI for users to interact with the chat server.
+ */
+class ChatClient {
+    private final JFrame frame = new JFrame("Chat Client");
+    private final JTextArea messageArea = new JTextArea(20, 50);
+    private final JTextField textField = new JTextField(50);
+    private PrintWriter writer;
+    private BufferedReader reader;
+
+    public ChatClient() {
+        // Layout GUI
+        messageArea.setEditable(false);
+        messageArea.setLineWrap(true);
+        messageArea.setWrapStyleWord(true);
+        frame.getContentPane().add(new JScrollPane(messageArea), BorderLayout.CENTER);
+
+        JPanel bottomPanel = new JPanel(new BorderLayout());
+        bottomPanel.add(textField, BorderLayout.CENTER);
+        
+        JButton sendButton = new JButton("Send");
+        bottomPanel.add(sendButton, BorderLayout.EAST);
+        
+        frame.getContentPane().add(bottomPanel, BorderLayout.SOUTH);
+
+        // Add action listeners
+        ActionListener sendListener = e -> sendMessage();
+        textField.addActionListener(sendListener);
+        sendButton.addActionListener(sendListener);
+
+        // Handle window closing
+        frame.setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
+        frame.addWindowListener(new WindowAdapter() {
+            @Override
+            public void windowClosing(WindowEvent e) {
+                if (writer != null) {
+                    writer.println("QUIT");
+                }
+            }
+        });
+        
+        frame.pack();
+        frame.setLocationRelativeTo(null); // Center on screen
+    }
+
+    private void sendMessage() {
+        try {
+            String message = textField.getText();
+            if (message != null && !message.trim().isEmpty()) {
+                writer.println(message);
+                textField.setText("");
+            }
+        } catch (Exception e) {
+            messageArea.append("[Error] Failed to send message.\n");
+            e.printStackTrace();
+        }
+    }
+
+    /**
+     * Connects to the server and starts the message-listening thread.
+     */
+    private void connectAndListen() {
+        try {
+            // Get server address
+            String serverAddress = JOptionPane.showInputDialog(
+                    frame,
+                    "Enter server IP Address (e.g., localhost):",
+                    "Connect to Server",
+                    JOptionPane.QUESTION_MESSAGE
+            );
+            if (serverAddress == null || serverAddress.trim().isEmpty()) {
+                frame.dispose(); // User cancelled
+                return;
+            }
+
+            // Get username
+            String username = JOptionPane.showInputDialog(
+                    frame,
+                    "Enter your username:",
+                    "Username",
+                    JOptionPane.QUESTION_MESSAGE
+            );
+            if (username == null || username.trim().isEmpty()) {
+                frame.dispose(); // User cancelled
+                return;
+            }
+            
+            frame.setTitle("Chat Client - " + username);
+            frame.setVisible(true);
+
+            // Establish connection
+            Socket socket = new Socket(serverAddress, 9090);
+            InputStream input = socket.getInputStream();
+            reader = new BufferedReader(new InputStreamReader(input));
+            OutputStream output = socket.getOutputStream();
+            writer = new PrintWriter(output, true); // auto-flush
+
+            // Start a new thread to listen for server messages
+            new Thread(() -> {
+                try {
+                    String serverMessage;
+                    while ((serverMessage = reader.readLine()) != null) {
+                        final String msg = serverMessage;
+                        // All GUI updates must be on the Event Dispatch Thread
+                        SwingUtilities.invokeLater(() -> {
+                            if (msg.startsWith("SUBMIT_USERNAME")) {
+                                writer.println(username);
+                            } else if (msg.startsWith("WELCOME")) {
+                                messageArea.append("[SYSTEM] Connected to chat server!\n");
+                            } else {
+                                messageArea.append(msg + "\n");
+                                // Auto-scroll to bottom
+                                messageArea.setCaretPosition(messageArea.getDocument().getLength());
+                            }
+                        });
+                    }
+                } catch (IOException e) {
+                    if (!socket.isClosed()) {
+                        SwingUtilities.invokeLater(() -> messageArea.append("[SYSTEM] Connection to server lost.\n"));
+                        e.printStackTrace();
+                    }
+                } finally {
+                    try {
+                        socket.close();
+                    } catch (IOException e) {
+                        // ignore
+                    }
+                }
+            }).start();
+
+        } catch (UnknownHostException e) {
+            JOptionPane.showMessageDialog(frame, "Unknown server: " + e.getMessage(), "Connection Error", JOptionPane.ERROR_MESSAGE);
+            frame.dispose();
+        } catch (IOException e) {
+            JOptionPane.showMessageDialog(frame, "Could not connect to server: " + e.getMessage(), "Connection Error", JOptionPane.ERROR_MESSAGE);
+            frame.dispose();
+        }
+    }
+
+    public static void main(String[] args) {
+        // Run the client GUI setup on the Event Dispatch Thread
+        SwingUtilities.invokeLater(() -> {
+            ChatClient client = new ChatClient();
+            client.connectAndListen();
+        });
+    }
+}
